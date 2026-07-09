@@ -38,16 +38,24 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    import sys
+    def _stage(msg: str) -> None:
+        print(f"[main] {msg}", file=sys.stderr, flush=True)
+
+    _stage("config: loading")
     try:
         # 1. 初始化配置
         settings = get_settings()
+        _stage(f"config: loaded (db={settings.db_path})")
 
         # 2. 初始化日志
         logger = get_logger(__name__)
         logger.info("Sequoia-X V2 启动")
+        _stage("config: done, init engine")
 
         # 3. 初始化数据引擎
         engine = DataEngine(settings)
+        _stage("engine: ready")
 
         if args.backfill:
             # ── 回填模式：单线程保守拉历史 K 线，自动多轮重跑 ──
@@ -59,7 +67,9 @@ def main() -> None:
 
         # ── 日常模式：单次 API 补今天 + 策略 + 推送 ──
         logger.info("开始拉取最新快照...")
+        _stage("sync: start sync_today_bulk")
         count = engine.sync_today_bulk()
+        _stage(f"sync: done count={count}")
         logger.info(f"快照同步完成，写入 {count} 只股票")
 
         # 4. 策略列表（新增策略在此追加即可）
