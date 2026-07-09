@@ -32,24 +32,90 @@ CREATE INDEX IF NOT EXISTS idx_symbol_date ON stock_daily (symbol, date);
 
 
 def _bs_fetch_batch(tasks: list) -> list:
-    """多进程 worker：独立 login，批量拉取 baostock 数据。"""
+    """多进程 worker：独立 login，批量拉取 baostock 数据。
+
+    设计要点（Windows spawn + baostock 长连接易超时）：
+      1. 子进程内显式设 socket 超时（main.py 的 setdefaulttimeout 不会跨进程继承）
+      2. 每 80 只重连一次，规避 baostock 服务端空闲超时
+      3. 遇 socket.timeout / OSError 立即重连 + 单只重试一次
+      4. 进度日志用 print+flush 直写 stderr，绕开 rich handler 与 multiprocessing IPC 冲突
+    """
+    import os
+    import socket
+    import sys
+    import time
     import baostock as bs
-    bs.login()
+
+    socket.setdefaulttimeout(15.0)  # 子进程必须显式设超时
+
+    RECONNECT_EVERY = 80
+    pid = os.getpid()
+
+    def _log(msg: str) -> None:
+        print(f"[worker-{pid}] {msg}", file=sys.stderr, flush=True)
+
+    def _login() -> bool:
+        lg = bs.login()
+        if lg.error_code != "0":
+            _log(f"login failed: {lg.error_msg}")
+            return False
+        return True
+
+    _log(f"start: {len(tasks)} tasks")
+    if not _login():
+        return []
+
     results = []
-    for symbol, bs_code, start, end in tasks:
-        rs = bs.query_history_k_data_plus(
-            bs_code,
-            "date,open,high,low,close,volume,amount",
-            start_date=start,
-            end_date=end,
-            frequency="d",
-            adjustflag="1",  # 后复权
-        )
-        if rs.error_code != "0":
-            continue
-        while rs.next():
-            results.append([symbol] + rs.get_row_data())
-    bs.logout()
+    try:
+        for idx, (symbol, bs_code, start, end) in enumerate(tasks):
+            # 周期性重连，防止服务端空闲超时
+            if idx > 0 and idx % RECONNECT_EVERY == 0:
+                _log(f"reconnect at idx={idx}")
+                bs.logout()
+                time.sleep(1)
+                if not _login():
+                    _log("reconnect failed, abort")
+                    return results
+
+            def _query():
+                return bs.query_history_k_data_plus(
+                    bs_code,
+                    "date,open,high,low,close,volume,amount",
+                    start_date=start,
+                    end_date=end,
+                    frequency="d",
+                    adjustflag="1",  # 后复权
+                )
+
+            try:
+                rs = _query()
+            except (socket.timeout, OSError) as exc:
+                _log(f"[{symbol}] socket err: {exc} -> reconnect+retry")
+                bs.logout()
+                time.sleep(1)
+                if not _login():
+                    continue
+                try:
+                    rs = _query()
+                except (socket.timeout, OSError):
+                    continue
+
+            if rs.error_code != "0":
+                if idx < 3 or idx % 50 == 0:
+                    _log(f"[{symbol}] bs err: {rs.error_msg}")
+                continue
+
+            while rs.next():
+                results.append([symbol] + rs.get_row_data())
+
+            if (idx + 1) % 100 == 0:
+                _log(f"progress {idx + 1}/{len(tasks)} got={len(results)}")
+    finally:
+        try:
+            bs.logout()
+        except Exception:
+            pass
+    _log(f"done: got {len(results)} rows from {len(tasks)} tasks")
     return results
 
 
@@ -96,10 +162,22 @@ class DataEngine:
 
     def sync_today_bulk(self) -> int:
         """多进程并行通过 baostock 拉取增量数据（后复权），写入 SQLite。"""
-        from datetime import date, timedelta
+        from datetime import date, datetime, timedelta
         from multiprocessing import Pool
 
-        today_str = date.today().strftime("%Y-%m-%d")
+        today = date.today()
+        today_str = today.strftime("%Y-%m-%d")
+
+        # A 股 15:00 收盘，按 15:30 之后才有当日数据为界；之前查也返回 0，浪费 5000+ 次请求
+        now = datetime.now()
+        is_post_close = now.hour > 15 or (now.hour == 15 and now.minute >= 30)
+        effective_end = today_str if is_post_close else (today - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        import sys
+        print(
+            f"[main] sync: now={now:%H:%M} post_close={is_post_close} effective_end={effective_end}",
+            file=sys.stderr, flush=True,
+        )
 
         tasks = []
         with sqlite3.connect(self.db_path) as conn:
@@ -112,24 +190,30 @@ class DataEngine:
             return 0
 
         for symbol, last_date in rows:
-            if last_date and last_date >= today_str:
+            if last_date and last_date >= effective_end:
                 continue
-            start = today_str
+            start = effective_end
             if last_date:
                 start = (date.fromisoformat(last_date) + timedelta(days=1)).strftime("%Y-%m-%d")
-            tasks.append((symbol, self._to_baostock_code(symbol), start, today_str))
+            # start 不会超过 effective_end
+            tasks.append((symbol, self._to_baostock_code(symbol), start, effective_end))
 
         if not tasks:
             logger.info("所有股票已是最新，无需更新")
             return 0
 
-        logger.info(f"需要更新 {len(tasks)} 只股票，启动多进程并行拉取...")
+        logger.info(f"需要更新 {len(tasks)} 只股票，启动单进程串行拉取...")
 
-        n_workers = min(8, len(tasks))
-        chunks = [tasks[i::n_workers] for i in range(n_workers)]
+        import sys
+        # baostock 同一账号不支持多 session 并发，强制 1 worker + 串行 chunk 即可。
+        # 多 worker 会相互踢下线，导致「用户未登录」/ 「登录频率太快」错误（Windows 上尤其明显）。
+        n_workers = 1
+        chunks = [tasks]
+        print(f"[main] sync: using single worker, total={len(tasks)}", file=sys.stderr, flush=True)
 
         with Pool(n_workers) as pool:
             batch_results = pool.map(_bs_fetch_batch, chunks)
+        print(f"[main] sync: pool.map returned, batches={len(batch_results)}", file=sys.stderr, flush=True)
 
         all_rows = []
         for batch in batch_results:
